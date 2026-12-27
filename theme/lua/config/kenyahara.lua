@@ -1,0 +1,54 @@
+-- theme choice is saved in a file for persistence on restart
+-- could use a plugin instead, but hey, this is more fun
+-- lualine theme gets stored separately due to possible naming differences
+
+local theme_file = vim.fn.stdpath("config") .. "/lua/config/saved_theme"
+
+_G.load_theme = function()
+    local file = io.open(theme_file, "r")
+	if file then
+		local colorscheme = file:read("*l")
+		local lualine_theme = file:read("*l")
+		vim.cmd("colorscheme " .. colorscheme)
+
+		-- Handle Kenya Hara's custom lualine theme
+		if colorscheme == "kenyahara" or colorscheme == "kenyahara-light" then
+			local kh = require("colors.kenyahara")
+			require("lualine").setup({ options = { theme = kh.lualine() } })
+		else
+			require("lualine").setup({ options = { theme = lualine_theme } })
+		end
+	file:close()
+	else
+		-- Default to Kenya Hara dark
+		vim.cmd("colorscheme kenyahara")
+		local kh = require("colors.kenyahara")
+		require("lualine").setup({ options = { theme = kh.lualine() } })
+	end
+end
+
+local themes = { --add more themes here, if installed
+	{ "kenyahara", "kenyahara" },
+	{ "kenyahara-light", "kenyahara-light" },
+	{ "catppuccin", "catppuccin" },
+	{ "gruvbox", "gruvbox" },
+}
+
+local current_theme_index = 1
+
+_G.switch_theme = function()
+	current_theme_index = current_theme_index % #themes + 1
+	local colorscheme, lualine = unpack(themes[current_theme_index])
+	vim.cmd("colorscheme " .. colorscheme)
+
+	-- Handle Kenya Hara's custom lualine theme
+	if colorscheme == "kenyahara" or colorscheme == "kenyahara-light" then
+		local kh = require("colors.kenyahara")
+		require("lualine").setup({ options = { theme = kh.lualine() } })
+	else
+		require("lualine").setup({ options = { theme = lualine } })
+	end
+
+	local file = io.open(theme_file, "w")
+	if file then file:write(colorscheme .. "\n" .. lualine) file:close() end
+end

@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Read only the ID and accounting data for one identified CLI conversation."""
+import json, os, re, sqlite3, sys
+from pathlib import Path
+
+HOME = Path.home()
+CODEX = Path(os.getenv("CODEX_HOME", HOME / ".codex"))
+CLAUDE = Path(os.getenv("CLAUDE_CONFIG_DIR", HOME / ".claude"))
+AGY = HOME / ".gemini/antigravity-cli"
+
+
+def codex(prefix, root):
+    # The TUI shortens a UUID to fit its OSC title. Never guess by recency.
+    for db in sorted(CODEX.glob("state_*.sqlite"), reverse=True):
+        try:
+            with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=.2) as con:
+                rows = con.execute("SELECT id, rollout_path FROM threads WHERE id GLOB ? AND cwd=? AND archived=0 LIMIT 2",
+                                   (prefix+"*", root)).fetchall()
+            if len(rows) == 1 and Path(rows[0][1]).is_file():
+                return rows[0][0], Path(rows[0][1])
+        except sqlite3.Error:
+            continue
+    return None, None
+
+
+def find(provider, prefix, root):
+    if not re.fullmatch(r"[0-9a-f-]{18,36}", prefix):
+        return None, None
+    if provider == "codex":
+        return codex(prefix, root)
+    if provider == "claude":
+        directory = re.sub(r"[^a-zA-Z0-9]", "-", root)
+        paths = list((CLAUDE/"projects"/directory).glob(prefix+"*.jsonl"))
+    else:
+        paths = list((AGY/"conversations").glob(prefix+"*.db"))
+    return (paths[0].stem, paths[0]) if len(paths) == 1 else (None, None)
+
+
+def transcript(provider, path):
+    data = {}
+    if provider == "agy":
+        return data
+    # Read only accounting events. Never return message bodies or tool arguments.
+    seen = set()
+    with path.open("rb") as stream:
+        if provider == "codex" and path.stat().st_size > 2_000_000:
+            stream.seek(-2_000_000, 2)
+            stream.readline()
+        for line in stream:
+            if b'"usage"' not in line and b'"token_count"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if provider == "codex":
+                payload = event.get("payload") or {}
+                if payload.get("type") != "token_count":
+                    continue
+                info = payload.get("info") or {}
+                total = info.get("total_token_usage") or {}
+                if total.get("total_tokens") is not None:
+                    data["tokens"] = total["total_tokens"]
+                window = info.get("model_context_window")
+                current = (info.get("last_token_usage") or {}).get("total_tokens")
+                if window and current:
+                    data["context"] = round(100*current/window, 1)
+                limits = payload.get("rate_limits") or {}
+                for key in ("primary", "secondary"):
+                    bucket = limits.get(key) or {}
+                    if "used_percent" in bucket:
+                        data[key] = [bucket.get("window_minutes") or 0, 100-bucket["used_percent"]]
+            elif event.get("type") == "assistant":
+                msg = event.get("message") or {}
+                usage = msg.get("usage") or {}
+                if not usage or msg.get("id") in seen:
+                    continue
+                if msg.get("id"):
+                    seen.add(msg["id"])
+                data["tokens"] = data.get("tokens", 0) + sum(usage.get(k) or 0 for k in
+                    ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    return data
+
+
+def title():
+    state = json.load(sys.stdin)
+    status = state.get("status", state.get("state", ""))
+    print("agy", state.get("conversation_id", ""), status, state.get("used_percentage", "-"))
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "title":
+        title()
+    else:
+        requests = json.load(sys.stdin)
+        result = []
+        for req in requests:
+            session, path = find(req["name"], req["prefix"], req["cwd"])
+            entry = {"session": session} if session else {}
+            if path and sys.argv[1] == "usage":
+                try:
+                    entry.update(transcript(req["name"], path))
+                except (ValueError, TypeError, AttributeError, OSError):
+                    pass
+            result.append(entry)
+        print(json.dumps(result))

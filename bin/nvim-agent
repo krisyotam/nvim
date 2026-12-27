@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Talk to the Neovim instance that launched this CLI via its existing Unix socket."""
+import argparse
+import base64
+import json
+import os
+import subprocess
+import sys
+import time
+
+parser = argparse.ArgumentParser()
+commands = parser.add_subparsers(dest="action", required=True)
+start = commands.add_parser("start")
+start.add_argument("provider", choices=["claude", "codex", "agy"])
+start.add_argument("--model")
+start.add_argument("--after", action="append", type=int, help="wait for this task to finish successfully")
+start.add_argument("--worktree", action="store_true", help="create an isolated checkout for this worker")
+start.add_argument("prompt")
+commands.add_parser("list")
+for action in ("read", "wait", "send", "stop"):
+    cmd = commands.add_parser(action)
+    cmd.add_argument("id", type=int)
+    if action == "send":
+        cmd.add_argument("prompt")
+    if action == "wait":
+        cmd.add_argument("--timeout", default=30, type=int)
+args = parser.parse_args()
+socket = os.environ.get("NVIM_AGENT_SOCKET")
+if not socket or not socket.startswith("/"):
+    sys.exit("Run this command from an agent opened inside Neovim.")
+request = {key: value for key, value in vars(args).items() if value is not None}
+request["root"] = os.environ["NVIM_AGENT_ROOT"]
+if request["action"] == "wait":
+    request["action"] = "read"
+data = base64.b64encode(json.dumps(request).encode()).decode()
+expr = f"""luaeval("require('config.workers').request(_A)", '{data}')"""
+deadline = time.monotonic() + getattr(args, "timeout", 0)
+while True:
+    try:
+        reply = subprocess.run(["nvim", "--server", socket, "--remote-expr", expr],
+                               capture_output=True, text=True, timeout=10, check=True)
+        result = json.loads(reply.stdout)
+    except (subprocess.SubprocessError, ValueError, OSError) as exc:
+        sys.exit(f"Neovim did not answer. Check the editor before retrying. {exc}")
+    if args.action != "wait" or result.get("status") not in ("queued", "running", "stopping") or time.monotonic() >= deadline:
+        break
+    time.sleep(0.5)
+print(json.dumps(result, ensure_ascii=False))
+sys.exit(int("error" in result))
