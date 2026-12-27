@@ -1,6 +1,7 @@
 vim.g.barbar_auto_setup = false -- disable auto-setup
 require("barbar").setup({
   animation = false,
+  auto_hide = 1,
 
   -- Enable/disable current/total tabpages indicator (top right corner)
   tabpages = true,
