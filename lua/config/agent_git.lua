@@ -7,20 +7,6 @@ local function git(cwd, args, input)
   return result.stdout
 end
 
-function M.create(root, title)
-  local base = vim.trim(git(root, { "rev-parse", "--verify", "HEAD" }))
-  local slug = (title or "chat"):lower():gsub("[^a-z0-9]+", "-"):sub(1, 32)
-  local id = slug .. "-" .. vim.fn.readfile("/proc/sys/kernel/random/uuid")[1]:sub(1, 8)
-  local storage = "/mnt/storage/" .. vim.env.USER
-  local dir = vim.env.NVIM_AGENT_WORKTREES or
-    (vim.fn.isdirectory(storage) == 1 and storage .. "/work/nvim-worktrees" or vim.fn.stdpath("data") .. "/worktrees")
-  local cwd = dir .. "/" .. vim.fs.basename(root) .. "/" .. id
-  vim.fn.mkdir(vim.fs.dirname(cwd), "p", 448)
-  local branch = "agent/" .. id
-  git(root, { "worktree", "add", "-b", branch, cwd, base })
-  return { cwd = cwd, base = base, branch = branch }
-end
-
 function M.diff(cwd, base)
   return git(cwd, { "diff", "--no-ext-diff", "--no-textconv", base or "HEAD", "--" })
 end
@@ -28,6 +14,7 @@ end
 local function apply(p)
   local chat = p.active
   assert(chat and chat.base and chat.cwd ~= p.cwd, "Select an isolated chat first")
+  assert(not chat.provider or chat.status == "done", "Wait for a successful task before applying it")
   assert(vim.trim(git(chat.cwd, { "branch", "--show-current" })) == chat.branch, "The worktree branch changed")
   local args = { "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary", chat.base, "--" }
   local patch = git(chat.cwd, args)
@@ -65,7 +52,7 @@ function M.setup(project, launch)
     local name = p.active and p.active.name or "claude"
     if vim.fn.executable(name) == 0 then return vim.notify("Missing " .. name, vim.log.levels.ERROR) end
     local title = opts.args ~= "" and opts.args or "worktree"
-    local ok, tree = pcall(M.create, p.cwd, title)
+    local ok, tree = pcall(require("config.workers").worktree, p.cwd, title)
     if not ok then return vim.notify(tree, vim.log.levels.ERROR) end
     vim.notify("Created " .. tree.branch .. " at " .. tree.cwd)
     launch(p, name, opts.args ~= "" and title or vim.fs.basename(tree.cwd), tree)

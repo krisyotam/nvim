@@ -1,49 +1,62 @@
-#!/usr/bin/env python3
-"""Talk to the Neovim instance that launched this CLI via its existing Unix socket."""
+#!/usr/bin/env -S python3 -I
+"""Submit, inspect and control background tasks for one Neovim checkout."""
 import argparse
-import base64
 import json
 import os
-import subprocess
+from pathlib import Path
 import sys
 import time
 
-parser = argparse.ArgumentParser()
-commands = parser.add_subparsers(dest="action", required=True)
-start = commands.add_parser("start")
-start.add_argument("provider", choices=["claude", "codex", "agy"])
-start.add_argument("--model")
-start.add_argument("--after", action="append", type=int, help="wait for this task to finish successfully")
-start.add_argument("--worktree", action="store_true", help="create an isolated checkout for this worker")
-start.add_argument("prompt")
-commands.add_parser("list")
-for action in ("read", "wait", "send", "stop"):
-    cmd = commands.add_parser(action)
-    cmd.add_argument("id", type=int)
-    if action == "send":
-        cmd.add_argument("prompt")
-    if action == "wait":
-        cmd.add_argument("--timeout", default=30, type=int)
-args = parser.parse_args()
-socket = os.environ.get("NVIM_AGENT_SOCKET")
-if not socket or not socket.startswith("/"):
-    sys.exit("Run this command from an agent opened inside Neovim.")
-request = {key: value for key, value in vars(args).items() if value is not None}
-request["root"] = os.environ["NVIM_AGENT_ROOT"]
-if request["action"] == "wait":
-    request["action"] = "read"
-data = base64.b64encode(json.dumps(request).encode()).decode()
-expr = f"""luaeval("require('config.workers').request(_A)", '{data}')"""
-deadline = time.monotonic() + getattr(args, "timeout", 0)
-while True:
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import task_queue
+
+
+def arguments():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="action", required=True)
+    start = commands.add_parser("start")
+    start.add_argument("provider", choices=["claude", "codex", "agy"])
+    start.add_argument("--model")
+    start.add_argument("--after", action="append", type=int, help="require successful completion of a task")
+    start.add_argument("--worktree", action="store_true", help="create an isolated checkout for this worker")
+    start.add_argument("prompt")
+    commands.add_parser("list")
+    for action in ("read", "wait", "send", "stop"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("id", type=int)
+        if action == "send":
+            cmd.add_argument("prompt")
+        if action == "wait":
+            cmd.add_argument("--timeout", default=30, type=int)
+    return {k: v for k, v in vars(parser.parse_args()).items() if v is not None}
+
+
+def main():
+    args = json.load(sys.stdin) if sys.argv[1:] == ["--request"] else arguments()
+    if os.getenv("NVIM_AGENT_ROOT"):
+        root = Path(os.environ["NVIM_AGENT_ROOT"]).resolve(strict=True)
+    else:
+        cwd = Path.cwd()
+        root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+    wait = args["action"] == "wait"
+    if wait:
+        args["action"] = "read"
+    db = task_queue.connect()
     try:
-        reply = subprocess.run(["nvim", "--server", socket, "--remote-expr", expr],
-                               capture_output=True, text=True, timeout=10, check=True)
-        result = json.loads(reply.stdout)
-    except (subprocess.SubprocessError, ValueError, OSError) as exc:
-        sys.exit(f"Neovim did not answer. Check the editor before retrying. {exc}")
-    if args.action != "wait" or result.get("status") not in ("queued", "running", "stopping") or time.monotonic() >= deadline:
-        break
-    time.sleep(0.5)
+        deadline = time.monotonic() + args.get("timeout", 0)
+        while True:
+            result = task_queue.request(db, str(root), args)
+            if not wait or result.get("status") not in task_queue.ACTIVE or time.monotonic() >= deadline:
+                return result
+            time.sleep(0.4)
+    finally:
+        db.close()
+
+
+try:
+    result = main()
+except (ValueError, RuntimeError, KeyError, OSError, task_queue.sqlite3.Error) as exc:
+    result = {"error": str(exc)}
 print(json.dumps(result, ensure_ascii=False))
 sys.exit(int("error" in result))

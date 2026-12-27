@@ -362,7 +362,7 @@ function M.setup()
   vim.keymap.set("x", "<leader>as", function() send(true) end, { desc = "Send selection to agent" })
   vim.keymap.set("n", "<leader>aa", "<cmd>ClaudeCodeDiffAccept<cr>", { desc = "Accept Claude diff" })
   vim.keymap.set("n", "<leader>ad", "<cmd>ClaudeCodeDiffDeny<cr>", { desc = "Reject Claude diff" })
-  vim.api.nvim_create_autocmd("BufEnter", {
+  vim.api.nvim_create_autocmd({ "BufEnter", "FocusGained", "CursorHold" }, {
     callback = function()
       if vim.bo.buftype == "" and not vim.bo.modified then vim.cmd("silent! checktime %") end
     end,
