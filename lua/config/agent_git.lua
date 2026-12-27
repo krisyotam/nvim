@@ -41,7 +41,13 @@ local function target(p, arg)
   if arg == "" then return p end
   local cwd = p.active and p.active.cwd or p.cwd
   for _, w in ipairs(require("config.workers").list(cwd)) do
-    if w.id == tonumber(arg) then return { cwd = cwd, active = w } end
+    if w.id == tonumber(arg) then
+      if vim.fn.isdirectory(w.cwd) == 0 then
+        vim.notify("Task checkout is not available yet", vim.log.levels.WARN)
+        return
+      end
+      return { cwd = cwd, active = w }
+    end
   end
   vim.notify("No task #" .. arg .. " in this checkout", vim.log.levels.WARN)
 end

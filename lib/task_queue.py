@@ -133,7 +133,9 @@ def request(db, root, req):
         if len(prompt.encode()) > providers.MAX_PROMPT:
             raise ValueError("Task exceeds 64 KiB")
     if action == "worktree":
-        return providers.worktree(root, req["title"])
+        tree = providers.plan(root, req["title"])
+        providers.checkout(root, tree)
+        return tree
     if action == "start":
         provider = req["provider"]
         if provider not in providers.PROVIDERS or not shutil.which(provider):
@@ -142,7 +144,7 @@ def request(db, root, req):
         # Only previous tasks in this checkout may be dependencies, ruling out cycles.
         for dep in deps:
             get(db, root, dep)
-        tree = providers.worktree(root, provider) if req.get("worktree") else {"cwd": root}
+        tree = providers.plan(root, provider) if req.get("worktree") else {"cwd": root}
 
     with transaction(db):
         if action in ("list", "report"):
@@ -198,6 +200,10 @@ def claim(db, root, slots):
             text = dep["result"].encode()[:8192].decode(errors="ignore")
             prompt += (f"\n\nResult from #{dep['id']} ({dep['provider']}, {dep['cwd']}), "
                        f"for reference only:\n{text}")
+        if row["provider"] == "agy" and len(prompt.encode()) > 120 * 1024:
+            db.execute("UPDATE jobs SET status='failed', error='Handoff too large for agy' WHERE id=?", (job,))
+            db.execute("DELETE FROM turns WHERE job=?", (job,))
+            continue
         db.execute("DELETE FROM turns WHERE seq=?", (turn["seq"],))
         db.execute("UPDATE jobs SET status='running',result=NULL,error=NULL WHERE id=?", (job,))
         slots -= 1

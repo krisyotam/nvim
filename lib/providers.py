@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import selectors
 import signal
 import subprocess
 import uuid
@@ -11,16 +13,17 @@ PROVIDERS = ("agy", "claude", "codex")
 MAX_PROMPT = 65536
 
 
-def worktree(root, title):
-    """Create an isolated checkout at the current commit and record the base for review."""
-    def git(*args):
-        proc = subprocess.run(["git", "-C", root, *args], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=90)
-        if proc.returncode:
-            raise ValueError(proc.stderr.strip() or "Git failed")
-        return proc.stdout.strip()
+def git(root, *args):
+    proc = subprocess.run(["git", "-C", root, *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=90)
+    if proc.returncode:
+        raise ValueError(proc.stderr.strip() or "Git failed")
+    return proc.stdout.strip()
 
-    base = git("rev-parse", "--verify", "HEAD")
+
+def plan(root, title):
+    """Pin HEAD at submission. A waiting task does not need a checkout yet."""
+    base = git(root, "rev-parse", "--verify", "HEAD")
     slug = re.sub("[^a-z0-9]+", "-", title.lower()).strip("-")[:32] or "chat"
     name = f"{slug}-{uuid.uuid4().hex[:8]}"
     storage = Path("/mnt/storage") / Path.home().name
@@ -28,10 +31,12 @@ def worktree(root, title):
     default = storage / "work/nvim-worktrees" if storage.is_dir() else data / "nvim/worktrees"
     dest = Path(os.getenv("NVIM_AGENT_WORKTREES") or default).expanduser().resolve()
     dest = dest / Path(root).name / name
-    dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    branch = "agent/" + name
-    git("worktree", "add", "-b", branch, str(dest), base)
-    return {"cwd": str(dest), "base": base, "branch": branch}
+    return {"cwd": str(dest), "base": base, "branch": "agent/" + name}
+
+
+def checkout(root, tree):
+    Path(tree["cwd"]).parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    git(root, "worktree", "add", "-b", tree["branch"], tree["cwd"], tree["base"])
 
 
 def command(task, prompt):
@@ -71,10 +76,51 @@ def tokens(usage):
     return None
 
 
+def exchange(child, prompt, cancel):
+    """Drain output while feeding stdin and checking for cancellation."""
+    with selectors.DefaultSelector() as sel:
+        sel.register(child.stdout, selectors.EVENT_READ)
+        if prompt:
+            sel.register(child.stdin, selectors.EVENT_WRITE)
+        while sel.get_map() and not cancel.is_set():
+            for key, _ in sel.select(0.25):
+                if key.fileobj is child.stdin:
+                    try:
+                        sent = os.write(key.fd, prompt[:select.PIPE_BUF])
+                        prompt = prompt[sent:]
+                    except BrokenPipeError:
+                        prompt = None
+                    if not prompt:
+                        sel.unregister(child.stdin)
+                        child.stdin.close()
+                else:
+                    block = os.read(key.fd, 65536)
+                    if block:
+                        yield block
+                    else:
+                        sel.unregister(child.stdout)
+        while child.poll() is None and not cancel.wait(0.25):
+            pass
+
+
+def lines(blocks):
+    # Discard each CLI event as it arrives, even on multi-hour coding runs.
+    pending = bytearray()
+    for block in blocks:
+        parts = block.split(b"\n")
+        pending.extend(parts[0])
+        if len(parts) > 1:
+            yield bytes(pending)
+            yield from parts[1:-1]
+            pending = bytearray(parts[-1])
+    if pending:
+        yield bytes(pending)
+
+
 def parse(provider, stdout):
     session = answer = error = usage = None
     if provider == "codex":
-        for line in stdout.splitlines():
+        for line in lines(stdout):
             try:
                 event = json.loads(line)
             except ValueError:
@@ -94,7 +140,7 @@ def parse(provider, stdout):
                 error = (event.get("error") or {}).get("message") or "Codex turn failed"
     else:
         try:
-            event = json.loads(stdout)
+            event = json.loads(b"".join(stdout))
         except ValueError:
             event = {}
         session = event.get("conversation_id") or event.get("session_id")
@@ -123,24 +169,18 @@ def terminate(child):
 
 
 def run(task, prompt, cancel):
+    if task["branch"] and not task["session"] and not cancel.is_set():
+        checkout(task["root"], task)
     args, stdin = command(task, prompt)
     if cancel.is_set():
         return None, None, None, "Canceled"
-    with subprocess.Popen(args, cwd=task["cwd"], start_new_session=True,
+    with subprocess.Popen(args, cwd=task["cwd"], start_new_session=True, bufsize=0,
                           stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
         try:
-            while not cancel.is_set():
-                try:
-                    out, _ = child.communicate(stdin, timeout=0.25)
-                    break
-                except subprocess.TimeoutExpired:
-                    stdin = None
-            else:
-                return None, None, None, "Canceled"
+            session, answer, usage, error = parse(task["provider"], exchange(child, stdin, cancel))
         finally:
             terminate(child)
-        session, answer, usage, error = parse(task["provider"], out)
         if error or child.returncode or not isinstance(answer, str) or not answer:
             # Avoid committing raw CLI logs, credentials or tool traces to the history.
             message = str(error)[:1000] if error else (

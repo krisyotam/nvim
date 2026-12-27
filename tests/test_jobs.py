@@ -47,6 +47,9 @@ if verb == 'private':
     text = 'completed'
 usage = dict(input_tokens=10, output_tokens=2)
 if provider == 'codex':
+    if verb == 'stream':
+        for _ in range(120):
+            print(json.dumps(dict(type='item.completed', item=dict(type="command_execution", text="z"*90000))))
     assert args[:2] == ['exec','--json']
     print(json.dumps(dict(type='thread.started',thread_id='fixture-id')))
     print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text=text))))
@@ -156,6 +159,15 @@ class Jobs(unittest.TestCase):
         bad = self.run_cli("start", "codex", "bad-json")["id"]
         self.assertEqual(self.run_cli("wait", bad, ok=False)["status"], "failed")
 
+    def test_streamed_output_and_large_input(self):
+        # Larger than a pipe buffer in both directions. Tool events must stay out of the result.
+        prompt = "stream " + "a"*59000
+        task = self.run_cli("start", "codex", prompt)["id"]
+        info = self.run_cli("wait", task, "--timeout", 10)
+        self.assertEqual(info["result"], prompt)
+        self.assertNotIn(b"z"*1024, self.db.read_bytes())
+        self.run_cli("start", "agy", "a"*65537, ok=False)
+
     def test_private_history_and_stale_runner(self):
         task = self.run_cli("start", "claude", "private do-not-keep-this-prompt")["id"]
         self.assertEqual(self.run_cli("wait", task)["result"], "completed")
@@ -182,6 +194,10 @@ class Jobs(unittest.TestCase):
         result = self.run_cli("wait", worker["id"])
         self.assertTrue(result["branch"].startswith("agent/"))
         self.assertEqual((Path(result["cwd"]) / "work.txt").read_text(), "isolated change")
+        failed = self.run_cli("start", "agy", "fail")["id"]
+        pending = self.run_cli("start", "claude", "--worktree", "--after", failed, "edit")
+        self.assertEqual(self.run_cli("wait", pending["id"], ok=False)["status"], "blocked")
+        self.assertFalse(Path(pending["cwd"]).exists())
         self.assertFalse((self.root / "work.txt").exists())
         self.assertFalse(list(self.home.rglob("should-not-exist")))
         self.assertEqual(result["result"], "edit $(touch should-not-exist)")
